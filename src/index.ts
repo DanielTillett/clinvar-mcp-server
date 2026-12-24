@@ -6,6 +6,8 @@
  * via NCBI E-utilities API.
  */
 
+import { XMLParser } from 'fast-xml-parser';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -38,7 +40,7 @@ function err(msg: string) {
 const BASE_URL = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils';
 const COMMON_PARAMS = {
   tool: 'nanoclaw',
-  email: 'clinvar-mcp@nanoclaw.dev',
+  email: process.env.NCBI_EMAIL,
   retmode: 'json',
 };
 
@@ -49,6 +51,28 @@ const api: AxiosInstance = axios.create({
     Accept: 'application/json',
     'User-Agent': 'ClinVar-MCP-Server/1.0.0',
   },
+});
+
+// E-utilities can report failures in an HTTP 200 response.
+api.interceptors.response.use(response => {
+  const body = response.data;
+  if (body?.error || body?.esearchresult?.error) {
+    throw new Error(String(body.error ?? body.esearchresult.error));
+  }
+  if (response.config.url === '/esearch.fcgi') {
+    const result = body?.esearchresult;
+    if (!Array.isArray(result?.idlist) || !/^\d+$/.test(String(result.count))) {
+      throw new Error('Invalid NCBI search response');
+    }
+  }
+  if (response.config.url === '/esummary.fcgi') {
+    const result = body?.result;
+    const ids = String(response.config.params.id).split(',');
+    if (!Array.isArray(result?.uids) || ids.some(id => !result[id] || result[id].error)) {
+      throw new Error('NCBI returned incomplete or invalid summaries');
+    }
+  }
+  return response;
 });
 
 /**
@@ -89,10 +113,11 @@ async function efetch(id: string) {
   const res = await api.get('/efetch.fcgi', {
     params: {
       tool: 'nanoclaw',
-      email: 'clinvar-mcp@nanoclaw.dev',
+      email: process.env.NCBI_EMAIL,
       db: 'clinvar',
       id,
-      rettype: 'variation',
+      rettype: 'vcv',
+      is_variationid: true,
       retmode: 'xml',
     },
     responseType: 'text',
@@ -100,68 +125,46 @@ async function efetch(id: string) {
   return res.data as string;
 }
 
-/**
- * Extract key fields from ClinVar variation XML.
- * Simple regex-based extraction to avoid XML parser dependency.
- */
-function parseVariationXml(xml: string) {
-  const extract = (tag: string) => {
-    const m = xml.match(new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`));
-    return m ? m[1].trim() : null;
-  };
+// Use only record-level VCV fields. Submission-level descriptions may
+// refer to different conditions and must not be mixed into the aggregate.
+const parser = new XMLParser({
+  ignoreAttributes: false,
+  parseTagValue: false,
+  isArray: name => ['SimpleAllele', 'Haplotype', 'Genotype', 'Gene', 'SequenceLocation', 'RCVAccession', 'ClassifiedCondition', 'HGVS'].includes(name),
+});
 
-  const extractAll = (tag: string) => {
-    const matches: string[] = [];
-    const re = new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`, 'g');
-    let m;
-    while ((m = re.exec(xml)) !== null) matches.push(m[1].trim());
-    return matches;
-  };
-
-  const extractAttr = (tag: string, attr: string) => {
-    const m = xml.match(new RegExp(`<${tag}[^>]*\\s${attr}="([^"]+)"`));
-    return m ? m[1].trim() : null;
-  };
-
+function parseVariationXml(xml: string, id: string) {
+  const archive = parser.parse(xml)?.['ClinVarResult-Set']?.VariationArchive;
+  if (!archive || archive['@_VariationID'] !== id) throw new Error('No matching ClinVar record');
+  const record = archive.ClassifiedRecord ?? archive.IncludedRecord;
+  const groups = [record, ...(record?.Genotype ?? [])];
+  const haplotypes = groups.flatMap(group => group?.Haplotype ?? []);
+  const alleles = [...groups, ...haplotypes].flatMap(group => group?.SimpleAllele ?? []);
+  if (!alleles.length) throw new Error('No supported alleles in ClinVar record');
+  const classification = record?.Classifications?.GermlineClassification;
+  const conditions = (record?.RCVList?.RCVAccession ?? []).flatMap((rcv: any) =>
+    (rcv.ClassifiedConditionList?.ClassifiedCondition ?? []).map((item: any) => item['#text'] ?? item)
+  );
+  const locations = alleles.flatMap(allele => allele.Location?.SequenceLocation ?? []).filter((loc: any) =>
+    loc['@_Chr'] && loc['@_start'] && loc['@_stop']
+  );
   return {
-    variation_id: extractAttr('VariationArchive', 'VariationID'),
-    variation_name: extractAttr('VariationArchive', 'VariationName'),
-    variation_type: extractAttr('VariationArchive', 'VariationType'),
-    record_status: extractAttr('VariationArchive', 'RecordStatus'),
-    species: extract('Species'),
-    gene_symbols: extractAll('Symbol'),
-    clinical_significances: extractAll('Description'),
-    review_statuses: extractAll('ReviewStatus'),
-    conditions: extractAll('Name'),
-    chromosomal_locations: extractAll('SequenceLocation')
-      .length > 0
-      ? extractAll('SequenceLocation')
-      : (() => {
-          // Try extracting from attributes
-          const locs: string[] = [];
-          const re = /<SequenceLocation[^>]*Chr="([^"]*)"[^>]*start="([^"]*)"[^>]*stop="([^"]*)"[^>]*/g;
-          let m;
-          while ((m = re.exec(xml)) !== null) {
-            locs.push(`chr${m[1]}:${m[2]}-${m[3]}`);
-          }
-          return locs;
-        })(),
-    hgvs_expressions: extractAll('NucleotideExpression')
-      .length > 0
-      ? extractAll('NucleotideExpression')
-      : (() => {
-          const exprs: string[] = [];
-          const re = /<NucleotideExpression[^>]*>[\s\S]*?<Expression>([^<]+)<\/Expression>/g;
-          let m;
-          while ((m = re.exec(xml)) !== null) exprs.push(m[1].trim());
-          return exprs;
-        })(),
+    variation_id: archive['@_VariationID'],
+    variation_name: archive['@_VariationName'],
+    variation_type: archive['@_VariationType'],
+    record_status: archive.RecordStatus,
+    species: archive.Species?.['#text'] ?? archive.Species,
+    gene_symbols: alleles.flatMap(allele => allele.GeneList?.Gene ?? []).map((gene: any) => gene['@_Symbol']).filter(Boolean),
+    clinical_significances: [classification?.Description].filter(Boolean),
+    review_statuses: [classification?.ReviewStatus].filter(Boolean),
+    conditions: [...new Set(conditions)],
+    chromosomal_locations: locations.map((loc: any) =>
+      (loc['@_Assembly'] ? loc['@_Assembly'] + ' ' : '') + 'chr' + loc['@_Chr'] + ':' + loc['@_start'] + '-' + loc['@_stop']
+    ),
+    hgvs_expressions: alleles.flatMap(allele => allele.HGVSlist?.HGVS ?? [])
+      .map((entry: any) => entry.NucleotideExpression?.Expression).filter(Boolean),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Method handlers
-// ---------------------------------------------------------------------------
 
 async function searchVariants(args: Record<string, unknown>) {
   const query = args.query as string | undefined;
@@ -200,9 +203,9 @@ async function getVariantSummary(args: Record<string, unknown>) {
       title: r?.title,
       variant_type: r?.obj_type,
       gene_sort: r?.gene_sort,
-      clinical_significance: r?.clinical_significance?.description,
-      review_status: r?.clinical_significance?.review_status,
-      last_evaluated: r?.clinical_significance?.last_evaluated,
+      clinical_significance: (r.germline_classification ?? r.clinical_significance)?.description,
+      review_status: (r.germline_classification ?? r.clinical_significance)?.review_status,
+      last_evaluated: (r.germline_classification ?? r.clinical_significance)?.last_evaluated,
       variation_set: r?.variation_set,
       supporting_submissions: r?.supporting_submissions,
       protein_change: r?.protein_change,
@@ -274,7 +277,7 @@ async function getVariantDetails(args: Record<string, unknown>) {
   if (!id) return err('id is required');
 
   const xml = await efetch(id);
-  const parsed = parseVariationXml(xml);
+  const parsed = parseVariationXml(xml, id);
 
   return txt({
     id,
@@ -342,9 +345,9 @@ async function getGeneVariantsSummary(args: Record<string, unknown>) {
       title: r?.title,
       variant_type: r?.obj_type,
       gene_sort: r?.gene_sort,
-      clinical_significance: r?.clinical_significance?.description,
-      review_status: r?.clinical_significance?.review_status,
-      last_evaluated: r?.clinical_significance?.last_evaluated,
+      clinical_significance: (r.germline_classification ?? r.clinical_significance)?.description,
+      review_status: (r.germline_classification ?? r.clinical_significance)?.review_status,
+      last_evaluated: (r.germline_classification ?? r.clinical_significance)?.last_evaluated,
       protein_change: r?.protein_change,
     };
   });
@@ -377,7 +380,7 @@ const server = new Server(
   { capabilities: { tools: {} } },
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
+const catalog = {
   tools: [
     {
       name: 'clinvar_data',
@@ -401,52 +404,57 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             ].join('\n'),
           },
           query: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description:
               'Free-text search query for search_variants (e.g. "BRCA1 pathogenic", "NM_000059.4:c.68_69del").',
           },
           id: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description: 'ClinVar variant ID for get_variant_summary or get_variant_details.',
           },
           ids: {
             type: 'array',
-            items: { type: 'string' },
+            items: { type: 'string', pattern: '\\S' },
+            minItems: 1, maxItems: 50,
             description: 'Array of ClinVar variant IDs for get_variant_summary (max 50).',
           },
           gene: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description:
               'Gene symbol (e.g. BRCA1, TP53) for search_by_gene, combined_search, or get_gene_variants_summary.',
           },
           condition: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description:
               'Disease or phenotype name for search_by_condition or combined_search (e.g. "Breast cancer", "Lynch syndrome").',
           },
           significance: {
-            type: 'string',
+            type: 'string', pattern: '\\S',
             description:
               'Clinical significance for search_by_significance or combined_search (e.g. "pathogenic", "likely benign", "uncertain significance").',
           },
           retmax: {
-            type: 'integer',
+            type: 'integer', minimum: 1, maximum: 500,
             description: 'Maximum number of results to return from search (default: 20, max: 500).',
           },
           retstart: {
-            type: 'integer',
+            type: 'integer', minimum: 0,
             description: 'Offset for pagination in search results (default: 0).',
           },
           limit: {
-            type: 'integer',
+            type: 'integer', minimum: 1, maximum: 50,
             description: 'Max variants to retrieve summaries for in get_gene_variants_summary (default: 10, max: 50).',
           },
         },
         required: ['method'],
+        additionalProperties: false,
       },
     },
   ],
-}));
+};
+
+const validate = new AjvJsonSchemaValidator().getValidator(catalog.tools[0].inputSchema);
+server.setRequestHandler(ListToolsRequestSchema, async () => catalog);
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (request.params.name !== 'clinvar_data') {
@@ -454,6 +462,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+  const check = validate(args);
+  if (!check.valid) return err(check.errorMessage);
+  const ids = [args.id, ...((args.ids as string[] | undefined) ?? [])];
+  if (ids.some(id => id !== undefined && !/^[1-9]\d*$/.test(String(id)))) return err('Expected numeric ClinVar IDs');
   const method = args.method as string;
 
   try {
