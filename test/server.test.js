@@ -42,3 +42,15 @@ test('includes nested alleles and labels each reference assembly', async () => {
   assert.deepEqual(result.gene_symbols, ['SECOND']);
   assert.deepEqual(result.chromosomal_locations, ['GRCh38 chr1:100-100']);
 });
+
+test('distinguishes invalid fields, unmatched phrases and incomplete pages', async () => {
+  const search = (query, args) => call('search_variants', { query, ...args });
+  for (const count of [0, 1]) {
+    await assert.rejects(search('field-' + count), /complete search term/);
+    const page = await search('phrase-' + count);
+    assert.equal(page.ids.length, count);
+    assert.deepEqual(page.unmatched_phrases, ['unmatched']);
+  }
+  await assert.rejects(search('short'), /Incomplete NCBI/);
+  assert.deepEqual((await search('short', { retstart: 3 })).ids, []);
+});

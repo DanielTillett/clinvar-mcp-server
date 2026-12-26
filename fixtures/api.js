@@ -2,6 +2,14 @@ import axios from 'axios';
 
 axios.defaults.adapter = async config => {
   const { url, params } = config;
+  if (url === '/esearch.fcgi' && /^(field|phrase)-(0|1)$/.test(params.term)) {
+    const [kind, count] = params.term.split('-');
+    const diagnostic = kind === 'field' ? 'fieldsnotfound' : 'phrasesnotfound';
+    return { config, data: { esearchresult: {
+      count, idlist: count === '1' ? ['10'] : [], errorlist: { [diagnostic]: ['unmatched'] },
+    } } };
+  }
+  if (params.term === 'short') return { config, data: { esearchresult: { count: '3', idlist: [] } } };
   if (url === '/efetch.fcgi') {
     if (params.rettype !== 'vcv' || !params.is_variationid) throw new Error('Expected VCV');
     if (params.id === '11') return { config, data: '<ClinVarResult-Set><VariationArchive VariationID="11">' +

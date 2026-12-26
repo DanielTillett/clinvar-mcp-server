@@ -64,6 +64,18 @@ api.interceptors.response.use(response => {
     if (!Array.isArray(result?.idlist) || !/^\d+$/.test(String(result.count))) {
       throw new Error('Invalid NCBI search response');
     }
+    for (const [name, errors] of Object.entries(result.errorlist ?? {})) {
+      if (name === 'phrasesnotfound' && Array.isArray(errors)) {
+        if (errors.length) result.unmatched_phrases = errors;
+      } else if (!Array.isArray(errors) || errors.length) {
+        throw new Error('NCBI could not apply the complete search term');
+      }
+    }
+    const { retstart = 0, retmax = 20 } = response.config.params;
+    const expected = Math.max(0, Math.min(retmax, Number(result.count) - retstart));
+    if (result.idlist.length !== expected || new Set(result.idlist).size !== expected) {
+      throw new Error('Incomplete NCBI search page');
+    }
   }
   if (response.config.url === '/esummary.fcgi') {
     const result = body?.result;
@@ -181,6 +193,7 @@ async function searchVariants(args: Record<string, unknown>) {
     retmax: parseInt(result.retmax, 10),
     retstart: parseInt(result.retstart, 10),
     ids: result.idlist,
+    unmatched_phrases: result.unmatched_phrases,
   });
 }
 
@@ -233,6 +246,7 @@ async function searchByGene(args: Record<string, unknown>) {
     retmax: parseInt(result.retmax, 10),
     retstart: parseInt(result.retstart, 10),
     ids: result.idlist,
+    unmatched_phrases: result.unmatched_phrases,
   });
 }
 
@@ -251,6 +265,7 @@ async function searchByCondition(args: Record<string, unknown>) {
     retmax: parseInt(result.retmax, 10),
     retstart: parseInt(result.retstart, 10),
     ids: result.idlist,
+    unmatched_phrases: result.unmatched_phrases,
   });
 }
 
@@ -269,6 +284,7 @@ async function searchBySignificance(args: Record<string, unknown>) {
     retmax: parseInt(result.retmax, 10),
     retstart: parseInt(result.retstart, 10),
     ids: result.idlist,
+    unmatched_phrases: result.unmatched_phrases,
   });
 }
 
@@ -311,6 +327,7 @@ async function combinedSearch(args: Record<string, unknown>) {
     retmax: parseInt(result.retmax, 10),
     retstart: parseInt(result.retstart, 10),
     ids: result.idlist,
+    unmatched_phrases: result.unmatched_phrases,
   });
 }
 
@@ -328,6 +345,7 @@ async function getGeneVariantsSummary(args: Record<string, unknown>) {
   if (ids.length === 0) {
     return txt({
       gene,
+      unmatched_phrases: searchResult.unmatched_phrases,
       count: 0,
       message: `No ClinVar variants found for gene ${gene}`,
       variants: [],
@@ -354,6 +372,7 @@ async function getGeneVariantsSummary(args: Record<string, unknown>) {
 
   return txt({
     gene,
+    unmatched_phrases: searchResult.unmatched_phrases,
     total_count: parseInt(searchResult.count, 10),
     showing: variants.length,
     variants,
